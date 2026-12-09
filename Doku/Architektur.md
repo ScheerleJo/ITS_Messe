@@ -7,18 +7,19 @@ Die Datenerfassung ist als **Client-Server-System mit Offline-Fähigkeit** aufge
 Durch diese Trennung funktioniert die Erfassung auch dann, wenn das Messenetz oder die Internetverbindung ausfällt. Es gehen keine Daten verloren, die Übertragung wird lediglich nachgeholt.
 
 ```text
- Messestand (Kunden-Netz, VLAN 20)                Firmenzentrale (Docker-Host)
-┌───────────────────────────────┐               ┌─────────────────────────────────────┐
-│ Laptop A   Laptop B  Laptop C │               │  Nginx Proxy Manager                │
-│ WinForms-App + SQLite (lokal) │   HTTPS/JSON  │  (Domain, TLS-Zertifikat)           │
-│ Status: local → remote        │ ────────────► │        │ HTTP, internes Docker-Netz │
-└───────────────┬───────────────┘   Internet    │        ▼                            │
-                │                                │  Container messe-api               │
-        Messe-Router                             │  (ASP.NET Core, Port 8080)         │
-  (192.168.4.128/25, NAT)                        │        │                            │
-                                                 │        ▼                            │
-                                                 │  SQLite messe.db (Docker-Volume)   │
-                                                 └─────────────────────────────────────┘
+ Messestand (Kunden-Netz, VLAN 20)            Heimnetz / Firmenzentrale
+┌───────────────────────────────┐             ┌──────────────────────────────────┐
+│ Laptop A   Laptop B  Laptop C │  HTTPS/JSON │ Reverse-Proxy-Server             │
+│ WinForms-App + SQLite (lokal) │ ──────────► │ Nginx Proxy Manager              │
+│ Status: local → remote        │  Internet   │ (Domain, TLS-Zertifikat)         │
+└───────────────┬───────────────┘             └────────────────┬─────────────────┘
+                │                                              │ HTTP, Port 5000
+        Messe-Router                          ┌────────────────▼─────────────────┐
+  (192.168.4.128/25, NAT)                     │ Docker-Host (mit Komodo)         │
+                                              │ Container messe-api              │
+                                              │ (ASP.NET Core, Port 8080 intern) │
+                                              │ SQLite messe.db (Docker-Volume)  │
+                                              └──────────────────────────────────┘
 ```
 
 ## Komponenten
@@ -42,10 +43,10 @@ Jeder Laptop („Station“) hat ein eindeutiges Kürzel, z. B. `A`. Jeder Kunde
 | Webserver | Kestrel (in ASP.NET Core enthalten), Port 8080 im Container |
 | Datenbank | SQLite (`Microsoft.Data.Sqlite`), Datei `messe.db` auf einem Docker-Volume |
 | Betrieb | Docker-Container, beschrieben in `Dockerfile` und `docker-compose.yml` |
-| Reverse Proxy | Nginx Proxy Manager: nimmt HTTPS-Anfragen für die Domain an und leitet sie im internen Docker-Netz an den Container weiter |
+| Reverse Proxy | Nginx Proxy Manager auf einem eigenen Server: nimmt HTTPS-Anfragen für die Domain an und leitet sie über das Heimnetz an Port 5000 des Docker-Hosts weiter |
 | Weboberfläche | Übersichtsseite mit Kundenliste, Protokoll der letzten Synchronisationen und CSV-Export |
 
-Der Container der API veröffentlicht selbst keinen Port. Er ist ausschließlich über den Reverse Proxy erreichbar, der auch das TLS-Zertifikat (Let's Encrypt) verwaltet.
+Der Container der API gibt nur Port 5000 im Heimnetz frei. Aus dem Internet ist er ausschließlich über den Reverse Proxy erreichbar, der auch das TLS-Zertifikat (Let's Encrypt) verwaltet. Am Router wird nur der Reverse Proxy freigegeben, nicht der Docker-Host.
 
 ### Netzwerk
 
@@ -118,7 +119,7 @@ Die Datenbankdatei liegt auf einem Docker-Volume und bleibt bei Neustarts und Up
 | Transportverschlüsselung | HTTPS mit TLS 1.2 oder höher über den Reverse Proxy, Zertifikat von Let's Encrypt |
 | Authentifizierung | Gemeinsamer API-Key im Header `X-Api-Key`, Vergleich in konstanter Zeit (Schutz vor Timing-Angriffen) |
 | Konfiguration | API-Key als Umgebungsvariable, nicht im Quellcode |
-| Angriffsfläche | API-Container ohne eigenen offenen Port, nur über den Reverse Proxy erreichbar; Container läuft ohne Root-Rechte |
+| Angriffsfläche | API nur im Heimnetz auf Port 5000 erreichbar, aus dem Internet nur über den Reverse Proxy; Container läuft ohne Root-Rechte |
 | Eingabeprüfung | Pflichtfelder, Feldlängen, GUID- und Datumsformat; höchstens 100 Kunden und 1 MB pro Request |
 | SQL-Injection | Ausschließlich parametrisierte SQL-Befehle |
 | DSGVO | Im Server-Log stehen nur IDs, Stationen und Anzahlen, keine personenbezogenen Daten |

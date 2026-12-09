@@ -6,20 +6,10 @@ services:
       API_KEY: ${API_KEY:?Bitte API_KEY in der Datei .env setzen}
     volumes:
       - daten:/data # SQLite-Datenbank messe.db
-    networks:
-      - proxy
-    # Kein "ports": Der Server ist nur über den Reverse Proxy erreichbar.
-    # Proxy Host im Nginx Proxy Manager: Scheme http, Hostname messe-api, Port 8080
-    #
-    # Nur falls der Proxy auf einem anderen Rechner läuft (Ziel dann: IP dieses Rechners, Port 5000):
-    # ports:
-    #   - "5000:8080"
+    ports:
+      # Der Nginx Proxy Manager läuft auf einem anderen Rechner und leitet hierher weiter.
+      # Proxy Host im NPM: Scheme http, IP dieses Docker-Hosts, Port 5000
+      - "5000:8080"
 
 volumes:
   daten:
-
-networks:
-  # Das Docker-Netzwerk, in dem der Nginx Proxy Manager bereits läuft
-  proxy:
-    external: true
-    name: ${PROXY_NETZWERK:?Bitte PROXY_NETZWERK in der Datei .env setzen}
