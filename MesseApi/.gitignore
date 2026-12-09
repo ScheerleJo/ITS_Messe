@@ -1,0 +1,7 @@
+bin/
+obj/
+.vs/
+.env
+*.db
+*.db-*
+kunden.json

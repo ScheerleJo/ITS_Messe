@@ -1,0 +1,130 @@
+# 4.2.1 Architektur
+
+## Überblick
+
+Die Datenerfassung ist als **Client-Server-System mit Offline-Fähigkeit** aufgebaut. Auf jedem der drei Messe-Laptops läuft eine eigenständige Desktop-Anwendung, die Registrierungen zuerst in einer lokalen SQLite-Datenbank speichert. Sobald eine Internetverbindung besteht, überträgt die Anwendung die neuen Datensätze über eine REST-API an den zentralen Server der Firmenzentrale. Dort werden die Daten aller Laptops in einer gemeinsamen Datenbank zusammengeführt.
+
+Durch diese Trennung funktioniert die Erfassung auch dann, wenn das Messenetz oder die Internetverbindung ausfällt. Es gehen keine Daten verloren, die Übertragung wird lediglich nachgeholt.
+
+```text
+ Messestand (Kunden-Netz, VLAN 20)                Firmenzentrale (Docker-Host)
+┌───────────────────────────────┐               ┌─────────────────────────────────────┐
+│ Laptop A   Laptop B  Laptop C │               │  Nginx Proxy Manager                │
+│ WinForms-App + SQLite (lokal) │   HTTPS/JSON  │  (Domain, TLS-Zertifikat)           │
+│ Status: local → remote        │ ────────────► │        │ HTTP, internes Docker-Netz │
+└───────────────┬───────────────┘   Internet    │        ▼                            │
+                │                                │  Container messe-api               │
+        Messe-Router                             │  (ASP.NET Core, Port 8080)         │
+  (192.168.4.128/25, NAT)                        │        │                            │
+                                                 │        ▼                            │
+                                                 │  SQLite messe.db (Docker-Volume)   │
+                                                 └─────────────────────────────────────┘
+```
+
+## Komponenten
+
+### Client: Erfassungsanwendung (Messe-Laptops)
+
+| Bestandteil | Umsetzung |
+|---|---|
+| Plattform | Windows-Desktop-Anwendung (WinForms), .NET Framework 4.8, C# 7.3 |
+| Lokale Datenbank | SQLite (Paket `System.Data.SQLite.Core`) |
+| Datenaustausch | JSON über `Newtonsoft.Json`, HTTP-Client mit 30 Sekunden Timeout |
+| Konfiguration | Datei `.env` neben der Programmdatei: `STATION_CODE`, `API_KEY`, `API_DOMAIN`, `ADMIN_PASSWORD` |
+
+Jeder Laptop („Station“) hat ein eindeutiges Kürzel, z. B. `A`. Jeder Kunde erhält beim Anlegen eine weltweit eindeutige ID (GUID) und einen Gutscheincode mit dem Stationskürzel als Präfix (z. B. `A-K7MP3XQ9`). Dadurch entstehen auch ohne Verbindung zum Server keine Überschneidungen zwischen den Laptops. Jeder Datensatz trägt lokal einen Status: `local` (noch nicht übertragen) oder `remote` (vom Server bestätigt).
+
+### Server: Sync-API (Firmenzentrale)
+
+| Bestandteil | Umsetzung |
+|---|---|
+| Plattform | ASP.NET Core Minimal API, .NET 10, C# |
+| Webserver | Kestrel (in ASP.NET Core enthalten), Port 8080 im Container |
+| Datenbank | SQLite (`Microsoft.Data.Sqlite`), Datei `messe.db` auf einem Docker-Volume |
+| Betrieb | Docker-Container, beschrieben in `Dockerfile` und `docker-compose.yml` |
+| Reverse Proxy | Nginx Proxy Manager: nimmt HTTPS-Anfragen für die Domain an und leitet sie im internen Docker-Netz an den Container weiter |
+| Weboberfläche | Übersichtsseite mit Kundenliste, Protokoll der letzten Synchronisationen und CSV-Export |
+
+Der Container der API veröffentlicht selbst keinen Port. Er ist ausschließlich über den Reverse Proxy erreichbar, der auch das TLS-Zertifikat (Let's Encrypt) verwaltet.
+
+### Netzwerk
+
+Die Laptops befinden sich im Kunden-Netz (VLAN 20, 192.168.4.160/29, Gateway 192.168.4.161). Die Anfragen an die API laufen über den Messe-Router ins Internet und von dort per HTTPS an die Domain der Firmenzentrale. Ein VPN ist für die Datenübertragung nicht notwendig, da die Verbindung durch TLS verschlüsselt und durch den API-Key geschützt ist.
+
+## Schnittstelle (REST-API)
+
+| Methode | Pfad | Zweck | Schutz |
+|---|---|---|---|
+| POST | `/customers/sync` | Bis zu 100 Kunden übertragen | API-Key |
+| GET | `/customers` | Alle Kunden exportieren (JSON, mit `?format=csv` als CSV) | API-Key |
+| GET | `/customers/coupon/{code}` | Gutscheincode prüfen | API-Key |
+| GET | `/health` | Erreichbarkeit prüfen (Docker-Healthcheck) | keiner |
+
+Der API-Key wird im HTTP-Header `X-Api-Key` mitgeschickt.
+
+Beispiel für eine Synchronisation:
+
+```json
+POST /customers/sync
+{
+  "station": "A",
+  "customers": [
+    { "id": "3f2b8c1e-6a4d-4e2b-9c1a-7d5e8f9a0b12", "lastname": "Muster", "prename": "Max",
+      "street": "Hauptstr.", "houseNumber": "12a", "zipCode": "01067", "city": "Dresden",
+      "companyname": null, "coupon": "A-K7MP3XQ9", "registerTimestamp": "2026-12-08T15:31:00Z" }
+  ]
+}
+
+Antwort 200 OK:
+{ "acceptedIds": ["3f2b8c1e-6a4d-4e2b-9c1a-7d5e8f9a0b12"], "rejected": [] }
+```
+
+Fehlerfälle: `401` bei fehlendem oder falschem API-Key, `400` bei ungültigem JSON oder mehr als 100 Kunden, `413` bei zu großen Anfragen, `5xx` bei Serverfehlern. Jede Fehlerantwort enthält eine kurze Meldung, die der Client anzeigt.
+
+## Ablauf der Synchronisation
+
+1. Der Kunde registriert sich am Laptop. Der Datensatz wird mit Status `local` in der lokalen SQLite-Datenbank gespeichert.
+2. Beim Synchronisieren liest der Client bis zu 100 Datensätze mit Status `local`, die ältesten zuerst.
+3. Er sendet sie in einem einzigen POST-Request an `/customers/sync`.
+4. Der Server prüft jeden Datensatz einzeln, speichert die gültigen in einer Transaktion und antwortet erst nach dem Speichern mit der Liste der angenommenen IDs.
+5. Der Client setzt nur diese IDs auf `remote`. Alle anderen bleiben `local` und werden beim nächsten Versuch erneut gesendet.
+6. Die Schritte 2 bis 5 wiederholen sich, bis keine Datensätze mit Status `local` mehr vorhanden sind.
+
+**Idempotenz:** Geht die Antwort des Servers unterwegs verloren, sendet der Client dieselben Kunden erneut. Der Server erkennt die bereits gespeicherte ID, legt keinen zweiten Datensatz an und bestätigt die ID trotzdem. Dadurch ist die Übertragung beliebig oft wiederholbar, ohne Duplikate zu erzeugen.
+
+**Teilerfolg:** Ist ein Datensatz ungültig (z. B. Pflichtfeld leer), wird nur dieser abgelehnt. Die übrigen Datensätze desselben Requests werden gespeichert.
+
+## Datenhaltung auf dem Server
+
+Tabelle `customers`:
+
+| Spalte | Typ | Bemerkung |
+|---|---|---|
+| `id` | TEXT | Primärschlüssel (GUID vom Client) |
+| `lastname`, `prename` | TEXT | Pflicht |
+| `street`, `house_number`, `zip_code`, `city` | TEXT | Pflicht; PLZ als Text, damit führende Nullen erhalten bleiben |
+| `companyname` | TEXT | optional, nur bei Firmenvertretern |
+| `coupon` | TEXT | Pflicht, **UNIQUE** |
+| `register_timestamp` | TEXT | Zeitpunkt der Registrierung, UTC im ISO-8601-Format |
+| `station` | TEXT | Kürzel des Laptops, von dem der Kunde stammt |
+| `received_at` | TEXT | Zeitpunkt des Eingangs beim Server, UTC |
+
+Die Datenbankdatei liegt auf einem Docker-Volume und bleibt bei Neustarts und Updates des Containers erhalten.
+
+## Sicherheit und Datenschutz
+
+| Maßnahme | Umsetzung |
+|---|---|
+| Transportverschlüsselung | HTTPS mit TLS 1.2 oder höher über den Reverse Proxy, Zertifikat von Let's Encrypt |
+| Authentifizierung | Gemeinsamer API-Key im Header `X-Api-Key`, Vergleich in konstanter Zeit (Schutz vor Timing-Angriffen) |
+| Konfiguration | API-Key als Umgebungsvariable, nicht im Quellcode |
+| Angriffsfläche | API-Container ohne eigenen offenen Port, nur über den Reverse Proxy erreichbar; Container läuft ohne Root-Rechte |
+| Eingabeprüfung | Pflichtfelder, Feldlängen, GUID- und Datumsformat; höchstens 100 Kunden und 1 MB pro Request |
+| SQL-Injection | Ausschließlich parametrisierte SQL-Befehle |
+| DSGVO | Im Server-Log stehen nur IDs, Stationen und Anzahlen, keine personenbezogenen Daten |
+
+## Betrieb
+
+Der Server wird als Docker-Compose-Stack betrieben. Das Image wird in zwei Stufen gebaut: Zuerst wird die Anwendung mit dem .NET SDK kompiliert, danach wird nur das Ergebnis in ein schlankes Laufzeit-Image kopiert. Docker prüft den Zustand des Containers regelmäßig über den Endpunkt `/health`. Die Bereitstellung erfolgt mit Komodo, das den Stack aus dem Git-Repository baut und startet.
+
+Für die Auswertung nach der Messe können alle Kunden über die Übersichtsseite als CSV-Datei exportiert werden.

@@ -1,0 +1,11 @@
+# Visual Studio und Build
+.vs/
+bin/
+obj/
+*.user
+
+# Secrets und lokale Daten
+.env
+*.db
+*.db-*
+kunden.json

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Messe-API</title>
+<style>
+  body { font-family: "Segoe UI", sans-serif; margin: 2rem; color: #222; }
+  h2 { margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #ccc; padding: .5rem; text-align: left; vertical-align: top; }
+  th { background: #f0f2f5; }
+  #protokoll td { font-family: Consolas, monospace; }
+  #protokoll td:first-child { white-space: nowrap; }
+  .ok { color: #107c10; }
+  .fehler { color: #c42b1c; }
+</style>
+</head>
+<body>
+<h1>Messe-API – Firmenzentrale</h1>
+<p id="verbindung">Verbinde …</p>
+<form id="anmeldung" hidden>
+  <label>API-Key: <input id="schluessel" type="password" autocomplete="off" required></label>
+  <button>Anzeigen</button>
+</form>
+
+<h2>Übermittelte Kunden (<span id="anzahl">0</span>) <button id="csv" type="button">CSV herunterladen</button></h2>
+<table>
+  <thead><tr><th>Name</th><th>Anschrift</th><th>Firma</th><th>Gutschein</th><th>Station</th><th>Registriert</th></tr></thead>
+  <tbody id="kunden"></tbody>
+</table>
+
+<h2>Letzte API-Aufrufe</h2>
+<table>
+  <thead><tr><th>Zeit</th><th>Methode</th><th>Pfad</th><th>Status</th><th>Ergebnis</th></tr></thead>
+  <tbody id="protokoll"></tbody>
+</table>
+
+<script>
+  const el = id => document.getElementById(id);
+  const header = () => ({ "X-Api-Key": sessionStorage.getItem("apiKey") ?? "" });
+  const zeit = iso => new Date(iso).toLocaleString("de-DE");
+
+  // textContent statt innerHTML: Kundeneingaben werden nie als HTML ausgeführt
+  function zeile(werte) {
+    const tr = document.createElement("tr");
+    for (const wert of werte) tr.insertCell().textContent = wert ?? "";
+    return tr;
+  }
+
+  async function laden() {
+    try {
+      const antwort = await fetch("/uebersicht", { headers: header() });
+      el("anmeldung").hidden = antwort.status !== 401;
+      if (antwort.status === 401) {
+        el("verbindung").textContent = sessionStorage.getItem("apiKey")
+          ? "API-Key ist falsch." : "Bitte API-Key eingeben.";
+        el("verbindung").className = "fehler";
+        return; // weiter geht es nach der Eingabe
+      }
+      const { kunden, protokoll } = await antwort.json();
+      el("anzahl").textContent = kunden.length;
+      el("kunden").replaceChildren(...kunden.map(k => zeile([
+        `${k.prename} ${k.lastname}`, `${k.street} ${k.houseNumber}, ${k.zipCode} ${k.city}`,
+        k.companyname, k.coupon, k.station, zeit(k.registerTimestamp)])));
+      el("protokoll").replaceChildren(...protokoll.map(a => {
+        const tr = zeile([new Date(a.zeit).toLocaleTimeString("de-DE"), a.methode, a.pfad, a.status, a.info]);
+        tr.cells[3].className = a.status < 400 ? "ok" : "fehler";
+        return tr;
+      }));
+      el("verbindung").textContent = "Server läuft, Anzeige aktualisiert sich automatisch.";
+      el("verbindung").className = "ok";
+    } catch {
+      el("verbindung").textContent = "Server nicht erreichbar.";
+      el("verbindung").className = "fehler";
+    }
+    setTimeout(laden, 2000);
+  }
+
+  el("anmeldung").onsubmit = e => {
+    e.preventDefault();
+    sessionStorage.setItem("apiKey", el("schluessel").value.trim());
+    laden();
+  };
+
+  el("csv").onclick = async () => {
+    const antwort = await fetch("/customers?format=csv", { headers: header() });
+    if (!antwort.ok) return alert("Export fehlgeschlagen: " + antwort.status);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await antwort.blob());
+    link.download = "kunden.csv";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+
+  laden();
+</script>
+</body>
+</html>
