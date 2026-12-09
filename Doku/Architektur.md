@@ -72,7 +72,9 @@ POST /customers/sync
   "customers": [
     { "id": "3f2b8c1e-6a4d-4e2b-9c1a-7d5e8f9a0b12", "lastname": "Muster", "prename": "Max",
       "street": "Hauptstr.", "houseNumber": "12a", "zipCode": "01067", "city": "Dresden",
-      "companyname": null, "coupon": "A-K7MP3XQ9", "registerTimestamp": "2026-12-08T15:31:00Z" }
+      "companyId": "F-1001", "companyname": "Muster GmbH", "coupon": "A-K7MP3XQ9",
+      "registerTimestamp": "2026-12-08T15:31:00Z",
+      "productGroups": [ { "id": 1, "name": "Hardware" }, { "id": 4, "name": "IT-Sicherheit" } ] }
   ]
 }
 
@@ -87,7 +89,7 @@ Fehlerfälle: `401` bei fehlendem oder falschem API-Key, `400` bei ungültigem J
 1. Der Kunde registriert sich am Laptop. Der Datensatz wird mit Status `local` in der lokalen SQLite-Datenbank gespeichert.
 2. Beim Synchronisieren liest der Client bis zu 100 Datensätze mit Status `local`, die ältesten zuerst.
 3. Er sendet sie in einem einzigen POST-Request an `/customers/sync`.
-4. Der Server prüft jeden Datensatz einzeln, speichert die gültigen in einer Transaktion und antwortet erst nach dem Speichern mit der Liste der angenommenen IDs.
+4. Der Server prüft jeden Datensatz einzeln. Jeder gültige Kunde wird zusammen mit seinen Produktinteressen gespeichert, entweder vollständig oder gar nicht. Erst nach dem Speichern antwortet der Server mit der Liste der angenommenen IDs.
 5. Der Client setzt nur diese IDs auf `remote`. Alle anderen bleiben `local` und werden beim nächsten Versuch erneut gesendet.
 6. Die Schritte 2 bis 5 wiederholen sich, bis keine Datensätze mit Status `local` mehr vorhanden sind.
 
@@ -97,18 +99,46 @@ Fehlerfälle: `401` bei fehlendem oder falschem API-Key, `400` bei ungültigem J
 
 ## Datenhaltung auf dem Server
 
-Tabelle `customers`:
+Die Server-Datenbank folgt dem Relationenmodell des Clients. Ein Kunde kann sich für mehrere Produktgruppen interessieren, eine Produktgruppe für viele Kunden. Diese n:m-Beziehung wird über die Zwischentabelle `kunden_interesse` abgebildet.
+
+```text
+kunden (1) ───< kunden_interesse >─── (1) produktgruppen
+```
+
+**kunden**(<u>kunden_id</u>, nachname, vorname, strasse, hausnummer, plz, ort, firmen_id, firmenname, gutscheincode, registriert_am, station, received_at)
+
+**produktgruppen**(<u>produktgruppen_id</u>, bezeichnung)
+
+**kunden_interesse**(<u>↑kunden_id</u>, <u>↑produktgruppen_id</u>)
+
+Tabelle `kunden`:
 
 | Spalte | Typ | Bemerkung |
 |---|---|---|
-| `id` | TEXT | Primärschlüssel (GUID vom Client) |
-| `lastname`, `prename` | TEXT | Pflicht |
-| `street`, `house_number`, `zip_code`, `city` | TEXT | Pflicht; PLZ als Text, damit führende Nullen erhalten bleiben |
-| `companyname` | TEXT | optional, nur bei Firmenvertretern |
-| `coupon` | TEXT | Pflicht, **UNIQUE** |
-| `register_timestamp` | TEXT | Zeitpunkt der Registrierung, UTC im ISO-8601-Format |
+| `kunden_id` | TEXT | Primärschlüssel (GUID vom Client) |
+| `nachname`, `vorname` | TEXT | Pflicht |
+| `strasse`, `hausnummer`, `plz`, `ort` | TEXT | Pflicht; PLZ als Text, damit führende Nullen erhalten bleiben |
+| `firmen_id`, `firmenname` | TEXT | optional, nur bei Firmenvertretern |
+| `gutscheincode` | TEXT | Pflicht, **UNIQUE** |
+| `registriert_am` | TEXT | Zeitpunkt der Registrierung, UTC im ISO-8601-Format |
 | `station` | TEXT | Kürzel des Laptops, von dem der Kunde stammt |
 | `received_at` | TEXT | Zeitpunkt des Eingangs beim Server, UTC |
+
+Tabelle `produktgruppen`:
+
+| Spalte | Typ | Bemerkung |
+|---|---|---|
+| `produktgruppen_id` | INTEGER | Primärschlüssel, ohne Autoincrement: die IDs sind auf allen Clients fest vergeben |
+| `bezeichnung` | TEXT | z. B. Hardware, Software, Netzwerktechnik, IT-Sicherheit, Cloud-Lösungen, IT-Service & Support |
+
+Die sechs bekannten Produktgruppen legt der Server beim ersten Start an. Sendet ein Client eine unbekannte Produktgruppe, legt der Server sie mit der übermittelten ID und Bezeichnung selbst an.
+
+Tabelle `kunden_interesse`:
+
+| Spalte | Typ | Bemerkung |
+|---|---|---|
+| `kunden_id` | TEXT | Fremdschlüssel auf `kunden`, Teil des Primärschlüssels |
+| `produktgruppen_id` | INTEGER | Fremdschlüssel auf `produktgruppen`, Teil des Primärschlüssels |
 
 Die Datenbankdatei liegt auf einem Docker-Volume und bleibt bei Neustarts und Updates des Containers erhalten.
 

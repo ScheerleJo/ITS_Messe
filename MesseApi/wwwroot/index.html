@@ -26,7 +26,7 @@
 
 <h2>Übermittelte Kunden (<span id="anzahl">0</span>) <button id="csv" type="button">CSV herunterladen</button></h2>
 <table>
-  <thead><tr><th>Name</th><th>Anschrift</th><th>Firma</th><th>Gutschein</th><th>Station</th><th>Registriert</th></tr></thead>
+  <thead><tr><th>Name</th><th>Anschrift</th><th>Firma</th><th>Interessen</th><th>Gutschein</th><th>Station</th><th>Registriert</th></tr></thead>
   <tbody id="kunden"></tbody>
 </table>
 
@@ -62,7 +62,8 @@
       el("anzahl").textContent = kunden.length;
       el("kunden").replaceChildren(...kunden.map(k => zeile([
         `${k.prename} ${k.lastname}`, `${k.street} ${k.houseNumber}, ${k.zipCode} ${k.city}`,
-        k.companyname, k.coupon, k.station, zeit(k.registerTimestamp)])));
+        [k.companyname, k.companyId && `(${k.companyId})`].filter(Boolean).join(" "),
+        k.productGroups.map(g => g.name).join(", "), k.coupon, k.station, zeit(k.registerTimestamp)])));
       el("protokoll").replaceChildren(...protokoll.map(a => {
         const tr = zeile([new Date(a.zeit).toLocaleTimeString("de-DE"), a.methode, a.pfad, a.status, a.info]);
         tr.cells[3].className = a.status < 400 ? "ok" : "fehler";

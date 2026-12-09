@@ -21,7 +21,7 @@ if (args.Contains("--healthcheck"))
 
 var builder = WebApplication.CreateBuilder(args);
 
-// 100 Kunden sind ca. 40 KB, größere Anfragen werden mit 413 abgelehnt
+// 100 Kunden sind ca. 50 KB, größere Anfragen werden mit 413 abgelehnt
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 1_000_000);
 
 var app = builder.Build();
@@ -32,7 +32,11 @@ var log = app.Logger;
 // =====================================================================
 
 var ordner = app.Configuration["DATEN_ORDNER"] ?? app.Environment.ContentRootPath;
-var verbindung = new SqliteConnectionStringBuilder { DataSource = Path.Combine(ordner, "messe.db") }.ToString();
+var verbindung = new SqliteConnectionStringBuilder
+{
+    DataSource = Path.Combine(ordner, "messe.db"),
+    ForeignKeys = true // Fremdschlüssel in kunden_interesse prüfen
+}.ToString();
 var schreibSperre = new SemaphoreSlim(1, 1); // Syncs mehrerer Stationen nacheinander schreiben
 
 SqliteConnection Oeffnen()
@@ -42,52 +46,113 @@ SqliteConnection Oeffnen()
     return db;
 }
 
-using (var db = Oeffnen())
+void Ausfuehren(SqliteConnection db, string sql, params (string Name, object? Wert)[] parameter)
 {
     var befehl = db.CreateCommand();
-    befehl.CommandText = """
-        CREATE TABLE IF NOT EXISTS customers (
-            id                 TEXT PRIMARY KEY,
-            lastname           TEXT NOT NULL,
-            prename            TEXT NOT NULL,
-            street             TEXT NOT NULL,
-            house_number       TEXT NOT NULL,
-            zip_code           TEXT NOT NULL,
-            city               TEXT NOT NULL,
-            companyname        TEXT,
-            coupon             TEXT NOT NULL UNIQUE,
-            register_timestamp TEXT NOT NULL,
-            station            TEXT NOT NULL,
-            received_at        TEXT NOT NULL
-        );
-        """;
+    befehl.CommandText = sql;
+    foreach (var (name, wert) in parameter) befehl.Parameters.AddWithValue(name, wert ?? DBNull.Value);
     befehl.ExecuteNonQuery();
 }
 
-List<KundeDb> KundenLesen(string bedingung = "", string? parameter = null)
+using (var db = Oeffnen())
+using (var tx = db.BeginTransaction())
+{
+    Ausfuehren(db, """
+        CREATE TABLE IF NOT EXISTS kunden (
+            kunden_id      TEXT PRIMARY KEY,
+            nachname       TEXT NOT NULL,
+            vorname        TEXT NOT NULL,
+            strasse        TEXT NOT NULL,
+            hausnummer     TEXT NOT NULL,
+            plz            TEXT NOT NULL,
+            ort            TEXT NOT NULL,
+            firmen_id      TEXT,
+            firmenname     TEXT,
+            gutscheincode  TEXT NOT NULL UNIQUE,
+            registriert_am TEXT NOT NULL,
+            station        TEXT NOT NULL,
+            received_at    TEXT NOT NULL
+        );
+
+        -- ID kommt vom Client, daher kein AUTOINCREMENT
+        CREATE TABLE IF NOT EXISTS produktgruppen (
+            produktgruppen_id INTEGER PRIMARY KEY,
+            bezeichnung       TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS kunden_interesse (
+            kunden_id         TEXT    NOT NULL REFERENCES kunden (kunden_id),
+            produktgruppen_id INTEGER NOT NULL REFERENCES produktgruppen (produktgruppen_id),
+            PRIMARY KEY (kunden_id, produktgruppen_id)
+        );
+
+        -- Auf allen Clients fest vergebene Produktgruppen
+        INSERT OR IGNORE INTO produktgruppen (produktgruppen_id, bezeichnung) VALUES
+            (1, 'Hardware'), (2, 'Software'), (3, 'Netzwerktechnik'),
+            (4, 'IT-Sicherheit'), (5, 'Cloud-Lösungen'), (6, 'IT-Service & Support');
+        """);
+
+    // Einmalige Übernahme aus der alten Tabelle "customers" (Version vor dem Handoff-Update)
+    var alt = db.CreateCommand();
+    alt.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'customers'";
+    if ((long)alt.ExecuteScalar()! > 0)
+    {
+        Ausfuehren(db, """
+            INSERT OR IGNORE INTO kunden
+            SELECT id, lastname, prename, street, house_number, zip_code, city, NULL, companyname,
+                   coupon, register_timestamp, station, received_at
+            FROM customers;
+            DROP TABLE customers;
+            """);
+        log.LogInformation("Alte Tabelle customers in kunden übernommen");
+    }
+
+    tx.Commit();
+}
+
+List<KundeExport> KundenLesen(string bedingung = "", string? parameter = null)
 {
     using var db = Oeffnen();
+
     var befehl = db.CreateCommand();
     befehl.CommandText = $"""
-        SELECT id, lastname, prename, street, house_number, zip_code, city, companyname,
-               coupon, register_timestamp, station, received_at
-        FROM customers {bedingung} ORDER BY register_timestamp
+        SELECT kunden_id, nachname, vorname, strasse, hausnummer, plz, ort, firmen_id, firmenname,
+               gutscheincode, registriert_am, station, received_at
+        FROM kunden {bedingung} ORDER BY registriert_am
         """;
     if (parameter is not null) befehl.Parameters.AddWithValue("$p", parameter);
 
-    var liste = new List<KundeDb>();
-    using var leser = befehl.ExecuteReader();
-    while (leser.Read())
+    var kunden = new List<KundeExport>();
+    using (var leser = befehl.ExecuteReader())
     {
-        liste.Add(new KundeDb(leser.GetString(0), leser.GetString(1), leser.GetString(2),
-            leser.GetString(3), leser.GetString(4), leser.GetString(5), leser.GetString(6),
-            leser.IsDBNull(7) ? null : leser.GetString(7), leser.GetString(8),
-            leser.GetString(9), leser.GetString(10), leser.GetString(11)));
+        string? Text(int i) => leser.IsDBNull(i) ? null : leser.GetString(i);
+        while (leser.Read())
+        {
+            kunden.Add(new KundeExport(Text(0)!, Text(1)!, Text(2)!, Text(3)!, Text(4)!, Text(5)!, Text(6)!,
+                Text(7), Text(8), Text(9)!, Text(10)!, Text(11)!, Text(12)!, new List<Produktgruppe>()));
+        }
     }
-    return liste;
+
+    // Interessen dazuladen
+    var interessen = db.CreateCommand();
+    interessen.CommandText = """
+        SELECT ki.kunden_id, p.produktgruppen_id, p.bezeichnung
+        FROM kunden_interesse ki JOIN produktgruppen p ON p.produktgruppen_id = ki.produktgruppen_id
+        ORDER BY p.produktgruppen_id
+        """;
+    var nachId = kunden.ToDictionary(k => k.Id);
+    using (var leser = interessen.ExecuteReader())
+    {
+        while (leser.Read())
+        {
+            if (nachId.TryGetValue(leser.GetString(0), out var kunde))
+                kunde.ProductGroups.Add(new Produktgruppe(leser.GetInt32(1), leser.GetString(2)));
+        }
+    }
+    return kunden;
 }
 
-var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+var json = new JsonSerializerOptions(JsonSerializerDefaults.Web); // unbekannte Felder werden ignoriert
 var protokoll = new List<Aufruf>();
 
 // =====================================================================
@@ -166,7 +231,7 @@ app.MapPost("/customers/sync", async (HttpContext context) =>
 
     var station = anfrage.Station.Trim();
     var abgelehnt = new List<Ablehnung>();
-    var kandidaten = new List<(string GesendeteId, KundeDb Kunde)>();
+    var kandidaten = new List<(string GesendeteId, KundeNeu Kunde)>();
 
     foreach (var c in anfrage.Customers)
     {
@@ -186,7 +251,7 @@ app.MapPost("/customers/sync", async (HttpContext context) =>
         {
             // Idempotenz: schon vorhandene IDs nicht neu anlegen, aber bestätigen
             var pruefung = db.CreateCommand();
-            pruefung.CommandText = "SELECT 1 FROM customers WHERE id = $id";
+            pruefung.CommandText = "SELECT 1 FROM kunden WHERE kunden_id = $id";
             pruefung.Parameters.AddWithValue("$id", k.Id);
             if (pruefung.ExecuteScalar() is not null)
             {
@@ -194,33 +259,47 @@ app.MapPost("/customers/sync", async (HttpContext context) =>
                 continue;
             }
 
-            var einfuegen = db.CreateCommand();
-            einfuegen.CommandText = """
-                INSERT INTO customers (id, lastname, prename, street, house_number, zip_code, city,
-                                       companyname, coupon, register_timestamp, station, received_at)
-                VALUES ($id, $lastname, $prename, $street, $houseNumber, $zipCode, $city,
-                        $companyname, $coupon, $registerTimestamp, $station, $receivedAt)
-                """;
-            einfuegen.Parameters.AddWithValue("$id", k.Id);
-            einfuegen.Parameters.AddWithValue("$lastname", k.Lastname);
-            einfuegen.Parameters.AddWithValue("$prename", k.Prename);
-            einfuegen.Parameters.AddWithValue("$street", k.Street);
-            einfuegen.Parameters.AddWithValue("$houseNumber", k.HouseNumber);
-            einfuegen.Parameters.AddWithValue("$zipCode", k.ZipCode);
-            einfuegen.Parameters.AddWithValue("$city", k.City);
-            einfuegen.Parameters.AddWithValue("$companyname", (object?)k.Companyname ?? DBNull.Value);
-            einfuegen.Parameters.AddWithValue("$coupon", k.Coupon);
-            einfuegen.Parameters.AddWithValue("$registerTimestamp", k.RegisterTimestamp);
-            einfuegen.Parameters.AddWithValue("$station", k.Station);
-            einfuegen.Parameters.AddWithValue("$receivedAt", k.ReceivedAt);
-
+            // Kunde und Interessen gemeinsam: scheitert ein Teil, wird nur dieser Kunde zurückgerollt
+            tx.Save("kunde");
             try
             {
-                einfuegen.ExecuteNonQuery();
+                Ausfuehren(db, """
+                    INSERT INTO kunden (kunden_id, nachname, vorname, strasse, hausnummer, plz, ort,
+                                        firmen_id, firmenname, gutscheincode, registriert_am, station, received_at)
+                    VALUES ($id, $nachname, $vorname, $strasse, $hausnummer, $plz, $ort,
+                            $firmenId, $firmenname, $gutscheincode, $registriertAm, $station, $receivedAt)
+                    """,
+                    ("$id", k.Id), ("$nachname", k.Lastname), ("$vorname", k.Prename), ("$strasse", k.Street),
+                    ("$hausnummer", k.HouseNumber), ("$plz", k.ZipCode), ("$ort", k.City),
+                    ("$firmenId", k.CompanyId), ("$firmenname", k.Companyname), ("$gutscheincode", k.Coupon),
+                    ("$registriertAm", k.RegisterTimestamp), ("$station", station),
+                    ("$receivedAt", DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'")));
+
+                foreach (var (gruppenId, name) in k.ProductGroups)
+                {
+                    // Unbekannte Produktgruppen anlegen, bekannte mit dem gesendeten Namen aktualisieren
+                    if (name is not null)
+                        Ausfuehren(db, """
+                            INSERT INTO produktgruppen (produktgruppen_id, bezeichnung) VALUES ($gid, $name)
+                            ON CONFLICT (produktgruppen_id) DO UPDATE SET bezeichnung = excluded.bezeichnung
+                            """, ("$gid", gruppenId), ("$name", name));
+                    else
+                        Ausfuehren(db, """
+                            INSERT OR IGNORE INTO produktgruppen (produktgruppen_id, bezeichnung) VALUES ($gid, $name)
+                            """, ("$gid", gruppenId), ("$name", $"Produktgruppe {gruppenId}"));
+
+                    Ausfuehren(db, """
+                        INSERT OR IGNORE INTO kunden_interesse (kunden_id, produktgruppen_id) VALUES ($id, $gid)
+                        """, ("$id", k.Id), ("$gid", gruppenId));
+                }
+
+                tx.Release("kunde");
                 gespeichert.Add(gesendeteId);
             }
-            catch (SqliteException e) when (e.SqliteErrorCode == 19) // UNIQUE: Coupon gehört schon zu anderer ID
+            catch (SqliteException e) when (e.SqliteErrorCode == 19) // UNIQUE: Gutscheincode gehört zu anderer ID
             {
+                tx.Rollback("kunde");
+                tx.Release("kunde");
                 abgelehnt.Add(new Ablehnung(gesendeteId, "Coupon ist bereits einem anderen Kunden zugeordnet"));
             }
         }
@@ -249,7 +328,7 @@ app.MapPost("/customers/sync", async (HttpContext context) =>
 });
 
 // Prüft einen Datensatz. Gibt den Ablehnungsgrund zurück oder null, wenn alles passt.
-static string? Pruefen(KundeSync? c, string station, out KundeDb? kunde)
+static string? Pruefen(KundeSync? c, string station, out KundeNeu? kunde)
 {
     kunde = null;
     if (c is null) return "Eintrag ist leer";
@@ -267,17 +346,34 @@ static string? Pruefen(KundeSync? c, string station, out KundeDb? kunde)
         if (wert.Length > 200) return $"Feld '{name}' ist zu lang";
     }
     if (c.Companyname?.Length > 200) return "Feld 'companyname' ist zu lang";
+    if (c.CompanyId?.Length > 100) return "Feld 'companyId' ist zu lang";
 
     if (!DateTime.TryParse(c.RegisterTimestamp, CultureInfo.InvariantCulture,
             DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var zeitpunkt))
         return "registerTimestamp ist kein gültiges Datum";
 
-    kunde = new KundeDb(
+    // Produktgruppen: laut Vertrag als Objekte { id, name }, zur Sicherheit auch als reine ID-Liste
+    var gruppen = new Dictionary<int, string?>();
+    foreach (var g in c.ProductGroups ?? new())
+    {
+        if (g?.Id is not > 0) return "productGroups enthält einen Eintrag ohne gültige id";
+        if (g.Name?.Length > 100) return "Name einer Produktgruppe ist zu lang";
+        gruppen[g.Id.Value] = string.IsNullOrWhiteSpace(g.Name) ? null : g.Name.Trim();
+    }
+    foreach (var gid in c.ProductGroupIds ?? new())
+    {
+        if (gid <= 0) return "productGroupIds enthält eine ungültige id";
+        gruppen.TryAdd(gid, null);
+    }
+    if (gruppen.Count > 50) return "Zu viele Produktgruppen";
+
+    static string? Leer(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+
+    kunde = new KundeNeu(
         id.ToString(), c.Lastname!.Trim(), c.Prename!.Trim(), c.Street!.Trim(), c.HouseNumber!.Trim(),
-        c.ZipCode!.Trim(), c.City!.Trim(),
-        string.IsNullOrWhiteSpace(c.Companyname) ? null : c.Companyname.Trim(),
-        c.Coupon!.Trim(), zeitpunkt.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'"),
-        station, DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'"));
+        c.ZipCode!.Trim(), c.City!.Trim(), Leer(c.CompanyId), Leer(c.Companyname), c.Coupon!.Trim(),
+        zeitpunkt.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'"),
+        gruppen.Select(g => (g.Key, g.Value)).ToList());
     return null;
 }
 
@@ -290,7 +386,7 @@ app.MapGet("/health", () =>
 {
     using var db = Oeffnen();
     var befehl = db.CreateCommand();
-    befehl.CommandText = "SELECT COUNT(*) FROM customers";
+    befehl.CommandText = "SELECT COUNT(*) FROM kunden";
     befehl.ExecuteScalar();
     return Results.Ok(new { status = "ok" });
 });
@@ -303,11 +399,14 @@ app.MapGet("/customers", (string? format) =>
 
     // Semikolon und BOM, damit Excel (deutsch) Spalten und Umlaute richtig erkennt
     var csv = new StringBuilder("﻿");
-    csv.AppendLine("id;lastname;prename;street;houseNumber;zipCode;city;companyname;coupon;registerTimestamp;station;receivedAt");
+    csv.AppendLine("id;lastname;prename;street;houseNumber;zipCode;city;companyId;companyname;" +
+                   "productGroups;coupon;registerTimestamp;station;receivedAt");
     foreach (var k in kunden)
     {
+        var gruppen = string.Join(", ", k.ProductGroups.Select(g => g.Name));
         csv.AppendLine(string.Join(';', new[] { k.Id, k.Lastname, k.Prename, k.Street, k.HouseNumber,
-            k.ZipCode, k.City, k.Companyname, k.Coupon, k.RegisterTimestamp, k.Station, k.ReceivedAt }.Select(Csv)));
+            k.ZipCode, k.City, k.CompanyId, k.Companyname, gruppen, k.Coupon, k.RegisterTimestamp,
+            k.Station, k.ReceivedAt }.Select(Csv)));
     }
     return Results.File(Encoding.UTF8.GetBytes(csv.ToString()), "text/csv; charset=utf-8", "kunden.csv");
 });
@@ -315,7 +414,7 @@ app.MapGet("/customers", (string? format) =>
 // Gutschein prüfen, z. B. bei der Einlösung am Stand
 app.MapGet("/customers/coupon/{code}", (string code) =>
 {
-    var treffer = KundenLesen("WHERE coupon = $p", code.Trim());
+    var treffer = KundenLesen("WHERE gutscheincode = $p", code.Trim());
     return treffer.Count == 0
         ? Results.NotFound(new { error = "Gutscheincode unbekannt" })
         : Results.Ok(treffer[0]);
@@ -342,19 +441,30 @@ static string Csv(string? wert)
 // Datenmodelle
 // =====================================================================
 
-// Wie vom Client gesendet. Alles als Text, damit ein fehlerhafter Datensatz
+// Wie vom Client gesendet. Texte als string, damit ein fehlerhafter Datensatz
 // nur diesen einen Kunden betrifft und nicht den ganzen Request.
 record SyncAnfrage(string? Station, List<KundeSync?>? Customers);
 
 record KundeSync(
     string? Id, string? Lastname, string? Prename, string? Street, string? HouseNumber,
-    string? ZipCode, string? City, string? Companyname, string? Coupon, string? RegisterTimestamp);
+    string? ZipCode, string? City, string? CompanyId, string? Companyname, string? Coupon,
+    string? RegisterTimestamp, List<ProduktgruppeSync?>? ProductGroups, List<int>? ProductGroupIds);
 
-// Wie in der Datenbank gespeichert
-record KundeDb(
+record ProduktgruppeSync(int? Id, string? Name);
+
+// Geprüfter Kunde, bereit zum Speichern (Produktgruppen: id, Name oder null)
+record KundeNeu(
     string Id, string Lastname, string Prename, string Street, string HouseNumber,
-    string ZipCode, string City, string? Companyname, string Coupon, string RegisterTimestamp,
-    string Station, string ReceivedAt);
+    string ZipCode, string City, string? CompanyId, string? Companyname, string Coupon,
+    string RegisterTimestamp, List<(int Id, string? Name)> ProductGroups);
+
+// Ausgabe für Export, Gutscheinprüfung und Übersichtsseite
+record KundeExport(
+    string Id, string Lastname, string Prename, string Street, string HouseNumber,
+    string ZipCode, string City, string? CompanyId, string? Companyname, string Coupon,
+    string RegisterTimestamp, string Station, string ReceivedAt, List<Produktgruppe> ProductGroups);
+
+record Produktgruppe(int Id, string Name);
 
 record Ablehnung(string? Id, string Reason);
 

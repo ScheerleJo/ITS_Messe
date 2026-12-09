@@ -22,9 +22,14 @@ Content-Type: application/json; charset=utf-8
       "houseNumber": "12a",
       "zipCode": "01067",
       "city": "Dresden",
+      "companyId": "F-1001",
       "companyname": "Muster GmbH",
       "coupon": "A-K7MP3XQ9",
-      "registerTimestamp": "2026-12-08T15:31:00.1234567Z"
+      "registerTimestamp": "2026-12-08T15:31:00.1234567Z",
+      "productGroups": [
+        { "id": 1, "name": "Hardware" },
+        { "id": 4, "name": "IT-Sicherheit" }
+      ]
     }
   ]
 }
@@ -39,10 +44,12 @@ Content-Type: application/json; charset=utf-8
   "customers": [
     { "id": "8d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "lastname": "Beispiel", "prename": "Erika",
       "street": "Ringweg", "houseNumber": "3", "zipCode": "80331", "city": "München",
-      "companyname": null, "coupon": "B-QW3RT7YP", "registerTimestamp": "2026-12-08T16:02:11.5Z" },
+      "companyId": null, "companyname": null, "coupon": "B-QW3RT7YP", "registerTimestamp": "2026-12-08T16:02:11.5Z",
+      "productGroups": [] },
     { "id": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "lastname": "", "prename": "Ohne",
       "street": "Weg", "houseNumber": "1", "zipCode": "12345", "city": "Ort",
-      "companyname": null, "coupon": "B-ZX9CV8BN", "registerTimestamp": "2026-12-08T16:05:00Z" }
+      "companyId": null, "companyname": null, "coupon": "B-ZX9CV8BN", "registerTimestamp": "2026-12-08T16:05:00Z",
+      "productGroups": [{ "id": 2, "name": "Software" }] }
   ]
 }
 
